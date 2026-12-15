@@ -1,0 +1,292 @@
+"""Desktop audio and speech adapter for cmd/emily-voice.
+
+Set EMILY_VOICE_DEVICE to pin both routes to a named headset. With no name,
+PortAudio uses the system default microphone and speaker (e.g. PipeWire).
+Set EMILY_VOICE_MCP_URL to the HTTPS endpoint and run this file with "login"
+followed by the path to the binary. Requires sounddevice, faster-whisper with
+a cached model (EMILY_VOICE_WHISPER_MODEL defaults to large-v3), mcp 2.x,
+edge-tts, and ffmpeg on PATH.
+"""
+
+import asyncio
+from collections import deque
+from contextlib import asynccontextmanager
+import json
+import os
+from pathlib import Path
+import secrets
+import select
+import subprocess
+import sys
+from threading import Event, Thread
+from urllib.parse import parse_qs, urlsplit
+
+RATE = 16_000
+SAMPLES = 320
+FRAME_BYTES = SAMPLES * 2
+
+
+def audio():
+    import sounddevice as sd
+
+    name = os.getenv("EMILY_VOICE_DEVICE")
+
+    def find_devices():
+        devices = sd.query_devices()
+        return tuple(
+            next((i for i, device in enumerate(devices)
+                  if device["name"] == name and device[f"max_{direction}_channels"]), None)
+            for direction in ("input", "output")
+        )
+
+    devices = find_devices() if name else sd.default.device
+    if name and None in devices:
+        sys.exit(f"Connect the configured headset: {name}")
+    capture_failed = Event()
+    pending = deque()
+    silence = bytes(FRAME_BYTES)
+
+    def render(output, frames, _time, _status):
+        output[:] = pending.popleft() if pending else silence
+
+    with sd.RawInputStream(device=devices[0], samplerate=RATE, channels=1,
+                           dtype="int16", blocksize=SAMPLES, latency="low") as mic:
+        speaker = sd.RawOutputStream(device=devices[1], samplerate=RATE, channels=1,
+                                     dtype="int16", blocksize=SAMPLES, latency="low",
+                                     callback=render)
+        with speaker:
+            def capture():
+                try:
+                    while True:
+                        chunk, overflow = mic.read(SAMPLES)
+                        sys.stdout.buffer.write(silence if overflow else chunk)
+                        sys.stdout.buffer.flush()
+                except (OSError, sd.PortAudioError):
+                    capture_failed.set()
+
+            worker = Thread(target=capture, daemon=True)
+            worker.start()
+            speaker.stop()
+            print("Microphone active. Speak naturally. Ctrl+C to exit.", file=sys.stderr)
+            commands = sys.stdin.buffer.raw
+            try:
+                while not capture_failed.is_set():
+                    if not select.select([commands], [], [], 0.2)[0]:
+                        if not mic.active or not speaker.active and pending:
+                            raise OSError("Headset disconnected")
+                        continue
+                    command = commands.read(1)
+                    if not command:
+                        return
+                    if command == b"S":
+                        speaker.abort()
+                        pending.clear()
+                        continue
+                    if command != b"P":
+                        raise ValueError("Unknown audio command")
+                    frame = read_frame(commands)
+                    if len(pending) >= 1000:
+                        raise OSError("Playback queue is full")
+                    pending.append(frame)
+                    if not speaker.active:
+                        speaker.start()
+                raise OSError("Microphone capture ended")
+            finally:
+                mic.abort()
+                worker.join(timeout=1)
+
+
+def read_frame(source):
+    frame = bytearray()
+    while len(frame) < FRAME_BYTES:
+        chunk = source.read(FRAME_BYTES - len(frame))
+        if not chunk:
+            raise EOFError("Incomplete playback frame")
+        frame.extend(chunk)
+    return bytes(frame)
+
+
+def transcribe():
+    import numpy as np
+    from faster_whisper import WhisperModel
+
+    model_name = os.getenv("EMILY_VOICE_WHISPER_MODEL", "large-v3")
+    model = WhisperModel(model_name, device="cpu", compute_type="int8",
+                         cpu_threads=4, local_files_only=True)
+    print("Whisper ready.", file=sys.stderr)
+    while header := sys.stdin.buffer.read(4):
+        size = int.from_bytes(header, "little")
+        if len(header) != 4 or size == 0 or size > 30 * RATE * 2 or size % 2:
+            raise ValueError("Invalid utterance size")
+        pcm = sys.stdin.buffer.read(size)
+        if len(pcm) != size:
+            raise EOFError("Incomplete utterance")
+        samples = np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32768
+        segments, _ = model.transcribe(samples, language="pt", beam_size=1,
+                                       condition_on_previous_text=False)
+        print(json.dumps(" ".join(part.text for part in segments).strip()), flush=True)
+
+
+def synthesize():
+    edge = os.getenv("EMILY_VOICE_EDGE_TTS", "edge-tts")
+    mp3 = subprocess.run(
+        [edge, "--voice", "pt-BR-FranciscaNeural", "--file", "-", "--write-media", "-"],
+        input=sys.stdin.buffer.read(), capture_output=True, timeout=15, check=True,
+    ).stdout
+    if not mp3:
+        raise ValueError("Speech synthesizer returned no audio")
+    subprocess.run(
+        ["ffmpeg", "-nostdin", "-v", "error", "-i", "pipe:0", "-f", "s16le",
+         "-ac", "1", "-ar", str(RATE), "pipe:1"],
+        input=mp3, check=True, stderr=subprocess.DEVNULL,
+    )
+
+
+def endpoint():
+    url = os.environ["EMILY_VOICE_MCP_URL"]
+    parts = urlsplit(url)
+    if (parts.scheme != "https" or not parts.hostname or parts.username
+            or parts.password or parts.query or parts.fragment):
+        raise ValueError("Set an HTTPS MCP URL without credentials or query parameters")
+    return url
+
+
+@asynccontextmanager
+async def mcp_session(**http_options):
+    import httpx2
+    from mcp import ClientSession
+    from mcp.client.streamable_http import streamable_http_client
+
+    url = endpoint()
+    async with httpx2.AsyncClient(follow_redirects=False, timeout=40, **http_options) as http:
+        async with streamable_http_client(url, http_client=http) as streams:
+            async with ClientSession(streams[0], streams[1]) as session:
+                await session.initialize()
+                yield session
+
+
+async def ask():
+    token = os.environ["EMILY_VOICE_TOKEN"]
+    async with mcp_session(headers={"Authorization": f"Bearer {token}"}) as session:
+        result = await session.call_tool("ask_emily", {"question": sys.stdin.read()})
+    if result.is_error:
+        raise ValueError("Hermes declined the public voice request")
+    answer = "\n".join(part.text for part in result.content if part.type == "text").strip()
+    if not answer or len(answer) > 1200:
+        raise ValueError("Unexpected Hermes voice response")
+    print(answer)
+
+
+async def authorize():
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import webbrowser
+
+    from mcp.client.auth import AuthorizationCodeResult, OAuthClientProvider
+    from mcp.shared.auth import OAuthClientMetadata
+    from pydantic import AnyUrl
+
+    class Storage:
+        tokens = client = None
+
+        async def get_tokens(self):
+            return self.tokens
+
+        async def set_tokens(self, tokens):
+            self.tokens = tokens
+
+        async def get_client_info(self):
+            return self.client
+
+        async def set_client_info(self, client):
+            self.client = client
+
+    storage = Storage()
+    loop = asyncio.get_running_loop()
+    callback = loop.create_future()
+    path = "/callback/" + secrets.token_urlsafe(9)
+
+    def finish(params):
+        if not callback.done():
+            callback.set_result(params)
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            target = urlsplit(self.path)
+            params = parse_qs(target.query)
+            if target.path != path or not params.get("code") or not params.get("state"):
+                self.send_error(400)
+                return
+            loop.call_soon_threadsafe(finish, params)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(b"Return to Emily Voice to finish connecting.")
+
+        def log_message(self, *_args):
+            pass  # The callback contains a single-use authorization code.
+
+    async def redirect(url):
+        print("Authorize Emily Voice in your browser.", file=sys.stderr)
+        if not await asyncio.to_thread(webbrowser.open, url):
+            raise OSError("Could not open the browser")
+
+    async def receive():
+        params = await asyncio.wait_for(callback, timeout=180)
+        return AuthorizationCodeResult(code=params["code"][0], state=params["state"][0],
+                                       iss=params.get("iss", [None])[0])
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        browser_callback = AnyUrl(f"http://127.0.0.1:{server.server_port}{path}")
+        worker = Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        try:
+            auth = OAuthClientProvider(
+                server_url=endpoint(),
+                client_metadata=OAuthClientMetadata(
+                    client_name="Emily Voice", redirect_uris=[browser_callback],
+                    grant_types=["authorization_code"], response_types=["code"],
+                    token_endpoint_auth_method="none", scope="diagnostics voice",
+                ),
+                storage=storage, redirect_handler=redirect, callback_handler=receive,
+            )
+            async with asyncio.timeout(195):
+                async with mcp_session(auth=auth) as session:
+                    tools = await session.list_tools()
+                    if not any(tool.name == "ask_emily" for tool in tools.tools):
+                        raise ValueError("The endpoint does not offer ask_emily")
+        finally:
+            server.shutdown()
+            worker.join()
+    if storage.tokens is None:
+        raise ValueError("No OAuth access token was issued")
+    return storage.tokens.access_token
+
+
+def main():
+    mode = sys.argv[1]
+    if mode == "login":
+        binary = sys.argv[2]
+        token = asyncio.run(authorize())
+        env = dict(os.environ, EMILY_VOICE_TOKEN=token)
+        os.execve(binary, [binary, "-python", sys.executable, "-adapter",
+                          str(Path(__file__).resolve()), *sys.argv[3:]], env)
+    elif mode == "audio":
+        audio()
+    elif mode == "transcribe":
+        transcribe()
+    elif mode == "ask":
+        asyncio.run(ask())
+    elif mode == "synthesize":
+        synthesize()
+    else:
+        sys.exit("Use login with the path to the emily-voice binary")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except Exception as error:
+        print(f"Emily Voice {sys.argv[1]}: {type(error).__name__}", file=sys.stderr)
+        sys.exit(1)
