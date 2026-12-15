@@ -13,7 +13,21 @@ import (
 func main() {
 	input := flag.String("time", "", "local time in HH:MM (default now)")
 	twelve := flag.Bool("12h", false, "use the 12-hour clock")
+	check := flag.Bool("check", false, "print a diagnostic sequence for all display segments")
 	flag.Parse()
+	if *check {
+		step := 0
+		if err := ganache.CheckDisplay(func(f ganache.Frame) error {
+			step++
+			fmt.Printf("Frame %02d  %02x  colon=%t\n", step, f.Digits, f.Colon)
+			render(f)
+			return nil
+		}); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
 	at := time.Now()
 	if *input != "" {
 		var err error
@@ -23,7 +37,10 @@ func main() {
 			os.Exit(2)
 		}
 	}
-	frame := ganache.Clock(at, !*twelve)
+	render(ganache.Clock(at, !*twelve))
+}
+
+func render(frame ganache.Frame) {
 	for row, masks := range [3][3]byte{{0, 1, 0}, {32, 64, 2}, {16, 8, 4}} {
 		for i, digit := range frame.Digits {
 			if i == 2 && frame.Colon && row > 0 {
