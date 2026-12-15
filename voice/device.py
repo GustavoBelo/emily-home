@@ -5,20 +5,23 @@ PortAudio uses the system default microphone and speaker (e.g. PipeWire).
 Set EMILY_VOICE_MCP_URL to the HTTPS endpoint and run this file with "login"
 followed by the path to the binary. Requires sounddevice, faster-whisper with
 a cached model (EMILY_VOICE_WHISPER_MODEL defaults to large-v3), mcp 2.x,
-edge-tts, and ffmpeg on PATH.
+edge-tts, and ffmpeg on PATH. Set EMILY_VOICE_SPEAKER_GUARD=1 on open speakers
+that echo into the microphone to pause recognition during playback.
 """
 
 import asyncio
 from collections import deque
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, closing
 import json
 import os
 from pathlib import Path
+from queue import Empty, Full, Queue
 import secrets
 import select
 import subprocess
 import sys
 from threading import Event, Thread
+import time
 from urllib.parse import parse_qs, urlsplit
 
 RATE = 16_000
@@ -43,43 +46,66 @@ def audio():
     if name and None in devices:
         sys.exit(f"Connect the configured headset: {name}")
     capture_failed = Event()
+    closing_capture = Event()
+    captured = Queue(maxsize=8)
     pending = deque()
     silence = bytes(FRAME_BYTES)
+    latency = 0.06 if name == "pulse" else "low"
+    guard_playback = os.getenv("EMILY_VOICE_SPEAKER_GUARD") == "1"
+    listen_after = 0.0
+
+    def record(input_frames, _frames, _time, status):
+        suppress = status.input_overflow or time.monotonic() < listen_after
+        try:
+            captured.put_nowait(silence if suppress else bytes(input_frames))
+        except Full:
+            pass
 
     def render(output, frames, _time, _status):
-        output[:] = pending.popleft() if pending else silence
+        nonlocal listen_after
+        if not pending:
+            output[:] = silence
+            return
+        if guard_playback:
+            # Allow the Bluetooth buffer and room echo to decay before listening again.
+            listen_after = time.monotonic() + 0.55
+        output[:] = pending.popleft()
 
     with sd.RawInputStream(device=devices[0], samplerate=RATE, channels=1,
-                           dtype="int16", blocksize=SAMPLES, latency="low") as mic:
+                           dtype="int16", blocksize=SAMPLES, latency=latency,
+                           callback=record) as mic:
         speaker = sd.RawOutputStream(device=devices[1], samplerate=RATE, channels=1,
-                                     dtype="int16", blocksize=SAMPLES, latency="low",
+                                     dtype="int16", blocksize=SAMPLES, latency=latency,
                                      callback=render)
-        with speaker:
+        with closing(speaker):
             def capture():
                 try:
-                    while True:
-                        chunk, overflow = mic.read(SAMPLES)
-                        sys.stdout.buffer.write(silence if overflow else chunk)
+                    while not closing_capture.is_set():
+                        try:
+                            chunk = captured.get(timeout=0.1)
+                        except Empty:
+                            continue
+                        sys.stdout.buffer.write(chunk)
                         sys.stdout.buffer.flush()
-                except (OSError, sd.PortAudioError):
+                except OSError:
                     capture_failed.set()
 
             worker = Thread(target=capture, daemon=True)
             worker.start()
-            speaker.stop()
             print("Microphone active. Speak naturally. Ctrl+C to exit.", file=sys.stderr)
             commands = sys.stdin.buffer.raw
             try:
                 while not capture_failed.is_set():
                     if not select.select([commands], [], [], 0.2)[0]:
-                        if not mic.active or not speaker.active and pending:
+                        if not mic.active:
                             raise OSError("Headset disconnected")
                         continue
                     command = commands.read(1)
                     if not command:
                         return
                     if command == b"S":
-                        speaker.abort()
+                        if speaker.active:
+                            speaker.abort()
                         pending.clear()
                         continue
                     if command != b"P":
@@ -92,7 +118,7 @@ def audio():
                         speaker.start()
                 raise OSError("Microphone capture ended")
             finally:
-                mic.abort()
+                closing_capture.set()
                 worker.join(timeout=1)
 
 
