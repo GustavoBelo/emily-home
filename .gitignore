@@ -11,3 +11,19 @@ __pycache__/
 backups/
 build/
 inputs/
+
+# Local settings, credentials and voice recordings
+.env
+.env.*
+!.env.example
+*.local.json
+*.local.yaml
+*.local.yml
+*.pem
+*.key
+*.p12
+home/private/
+home/**/*.wav
+home/**/*.opus
+home/**/*.flac
+home/**/*.pcm
