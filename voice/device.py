@@ -11,6 +11,7 @@ on open speakers that echo into the microphone to pause listening until a reply 
 """
 
 import asyncio
+from io import BytesIO
 from collections import deque
 from contextlib import asynccontextmanager, closing
 import json
@@ -24,6 +25,7 @@ import sys
 from threading import Event, Thread
 import time
 from urllib.parse import parse_qs, urlsplit
+import wave
 
 RATE = 16_000
 SAMPLES = 320
@@ -156,17 +158,33 @@ def transcribe():
 
 
 def synthesize():
-    edge = os.getenv("EMILY_VOICE_EDGE_TTS", "edge-tts")
-    mp3 = subprocess.run(
-        [edge, "--voice", "pt-BR-FranciscaNeural", "--file", "-", "--write-media", "-"],
-        input=sys.stdin.buffer.read(), capture_output=True, timeout=15, check=True,
-    ).stdout
-    if not mp3:
+    from agenda import PRIVATE_PREFIX
+
+    text = sys.stdin.read()
+    if text.startswith(PRIVATE_PREFIX):
+        model = os.getenv("EMILY_VOICE_PRIVATE_TTS_MODEL")
+        if not model:
+            # Keep private text out of Edge TTS when the local voice is unavailable.
+            text = "A voz local para consultas privadas ainda precisa ser configurada."
+        else:
+            from piper_tts import PiperVoice
+
+            output = BytesIO()
+            with wave.open(output, "wb") as wav:
+                PiperVoice.load(model).synthesize_wav(text.removeprefix(PRIVATE_PREFIX), wav)
+            media = output.getvalue()
+    if not text.startswith(PRIVATE_PREFIX):
+        edge = os.getenv("EMILY_VOICE_EDGE_TTS", "edge-tts")
+        media = subprocess.run(
+            [edge, "--voice", "pt-BR-FranciscaNeural", "--file", "-", "--write-media", "-"],
+            input=text.encode(), capture_output=True, timeout=15, check=True,
+        ).stdout
+    if not media:
         raise ValueError("Speech synthesizer returned no audio")
     subprocess.run(
         ["ffmpeg", "-nostdin", "-v", "error", "-i", "pipe:0", "-f", "s16le",
          "-ac", "1", "-ar", str(RATE), "pipe:1"],
-        input=mp3, check=True, stderr=subprocess.DEVNULL,
+        input=media, check=True, stderr=subprocess.DEVNULL,
     )
 
 
@@ -210,12 +228,28 @@ class RejectedAccessToken(Exception):
 
 
 async def ask():
+    from agenda import PRIVATE_PREFIX, read_sources, route
+
     remember = os.getenv("EMILY_VOICE_REMEMBER") == "1"
-    token = await desktop_token(interactive=False) if remember else os.environ["EMILY_VOICE_TOKEN"]
     question = sys.stdin.read()
+    try:
+        personal = route(question)
+    except ValueError:
+        print(PRIVATE_PREFIX + "Diga uma data válida para eu consultar.")
+        return
+
+    if personal and not remember:
+        print(PRIVATE_PREFIX + "Este cliente ainda precisa de autorização para consultar seus dados.")
+        return
+    token = await desktop_token(interactive=False, agenda=bool(personal)) if remember else os.environ["EMILY_VOICE_TOKEN"]
+    if personal and not token:
+        print(PRIVATE_PREFIX + "A autorização de leitura da agenda e das tarefas ainda está pendente.")
+        return
 
     async def call(access_token):
         async with mcp_session(headers={"Authorization": f"Bearer {access_token}"}) as session:
+            if personal:
+                return await read_sources(session, personal)
             return await session.call_tool("ask_emily", {"question": question})
 
     try:
@@ -223,7 +257,14 @@ async def ask():
     except RejectedAccessToken:
         if not remember:
             raise
-        result = await call(await desktop_token(interactive=False, rejected_token=token))
+        replacement = await desktop_token(interactive=False, rejected_token=token, agenda=bool(personal))
+        if personal and not replacement:
+            print(PRIVATE_PREFIX + "Não consegui renovar a autorização de leitura dos seus dados.")
+            return
+        result = await call(replacement)
+    if personal:
+        print(PRIVATE_PREFIX + result)
+        return
     if result.is_error:
         raise ValueError("Hermes declined the public voice request")
     answer = "\n".join(part.text for part in result.content if part.type == "text").strip()
@@ -239,14 +280,17 @@ async def authorize():
     return tokens.access_token
 
 
-async def desktop_token(interactive, rejected_token=None):
+async def desktop_token(interactive, rejected_token=None, agenda=False):
     from session_keyring import Grant, Keyring, refresh, refresh_endpoint
 
     url = endpoint()
     keyring = Keyring(url)
     with keyring.lock():
         grant = keyring.load()
-        if grant and grant.expires_at > time.time() and grant.access_token != rejected_token:
+        if interactive and grant and "agenda.read" in grant.scope.split():
+            agenda = True
+        usable = grant and (not agenda or "agenda.read" in grant.scope.split())
+        if usable and grant.expires_at > time.time() and grant.access_token != rejected_token:
             if not interactive:
                 return grant.access_token
             try:
@@ -255,18 +299,24 @@ async def desktop_token(interactive, rejected_token=None):
                 return grant.access_token
             except RejectedAccessToken:
                 pass
-        if grant and (token := await refresh(keyring, grant)):
+        if usable and (token := await refresh(keyring, grant)):
             return token
         if not interactive:
+            if agenda:
+                return None
             sys.exit("Emily Voice authorization expired. Relaunch to authorize in the browser.")
-        token_endpoint = await refresh_endpoint(url)
-        tokens, client = await browser_authorize(offline=token_endpoint is not None)
+        token_endpoint = await refresh_endpoint(url, required_scope="agenda.read" if agenda else None)
+        if agenda and not token_endpoint:
+            sys.exit("Hermes ainda não oferece a autorização de leitura da agenda.")
+        tokens, client = await browser_authorize(offline=token_endpoint is not None, agenda=agenda)
+        if agenda and "agenda.read" not in (tokens.scope or "").split():
+            sys.exit("A sessão de leitura da agenda não foi concedida.")
         keyring.save(Grant(tokens.access_token, time.time() + (tokens.expires_in or 0),
-                           tokens.refresh_token, client.client_id, token_endpoint))
+                           tokens.refresh_token, client.client_id, token_endpoint, tokens.scope or ""))
         return tokens.access_token
 
 
-async def browser_authorize(offline=False):
+async def browser_authorize(offline=False, agenda=False):
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     import webbrowser
 
@@ -334,6 +384,12 @@ async def browser_authorize(offline=False):
         worker = Thread(target=server.serve_forever, daemon=True)
         worker.start()
         try:
+            if agenda:
+                # The SDK derives the default scope from PRM. Request this
+                # optional scope explicitly after the user chooses to enroll.
+                from session_keyring import authorize_agenda
+
+                return await authorize_agenda(endpoint(), str(browser_callback), redirect, receive)
             auth = OAuthClientProvider(
                 server_url=endpoint(),
                 client_metadata=OAuthClientMetadata(
@@ -374,6 +430,9 @@ def main():
         transcribe()
     elif mode == "ask":
         asyncio.run(ask())
+    elif mode == "authorize-agenda":
+        asyncio.run(desktop_token(interactive=True, agenda=True))
+        print("Autorização de leitura salva no chaveiro.")
     elif mode == "synthesize":
         synthesize()
     else:

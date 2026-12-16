@@ -248,7 +248,7 @@ func replyTo(session context.Context, python, adapter, token string, whisper *re
 			if play(frame) != nil {
 				return
 			}
-			if offset == 0 {
+			if offset == 0 && !strings.HasPrefix(answer, "[Emily private]\n") {
 				history.Lock()
 				if turn.Err() == nil {
 					history.question, history.answer = question, answer

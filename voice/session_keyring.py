@@ -2,14 +2,16 @@
 
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
+from base64 import urlsafe_b64encode
 import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path
 import subprocess
+import secrets
 import time
-from urllib.parse import urlsplit
+from urllib.parse import urlencode, urlsplit
 
 
 @dataclass
@@ -19,6 +21,7 @@ class Grant:
     refresh_token: str | None = None
     client_id: str | None = None
     token_endpoint: str | None = None
+    scope: str = ""
 
 
 class Keyring:
@@ -48,7 +51,15 @@ class Keyring:
                        timeout=15, check=True)
 
 
-async def refresh_endpoint(endpoint):
+def issuer_endpoint(issuer, url):
+    target = urlsplit(url)
+    if (f"{target.scheme}://{target.netloc}" != issuer
+            or target.username or target.password or target.query or target.fragment):
+        raise ValueError("Unexpected authorization server for Emily Voice")
+    return url
+
+
+async def issuer_metadata(endpoint):
     import httpx2
 
     parts = urlsplit(endpoint)
@@ -56,19 +67,60 @@ async def refresh_endpoint(endpoint):
     async with httpx2.AsyncClient(follow_redirects=False, timeout=10) as http:
         response = await http.get(issuer + "/.well-known/oauth-authorization-server")
     if response.status_code == 404:
-        return None
+        return issuer, {}
     response.raise_for_status()
     metadata = response.json()
-    if ("refresh_token" not in metadata.get("grant_types_supported", ())
-            or "offline_access" not in metadata.get("scopes_supported", ())):
+    if metadata["issuer"].rstrip("/") != issuer:
+        raise ValueError("Unexpected OAuth issuer for Emily Voice")
+    return issuer, metadata
+
+
+async def refresh_endpoint(endpoint, required_scope=None):
+    issuer, metadata = await issuer_metadata(endpoint)
+    scopes = metadata.get("scopes_supported", ())
+    if required_scope and required_scope not in scopes:
         return None
-    url = metadata["token_endpoint"]
-    target = urlsplit(url)
-    if (metadata["issuer"].rstrip("/") != issuer or target.scheme != parts.scheme
-            or target.netloc != parts.netloc or target.username or target.password
-            or target.fragment):
-        raise ValueError("Unexpected authorization server for Emily Voice")
-    return url
+    if ("refresh_token" not in metadata.get("grant_types_supported", ())
+            or "offline_access" not in scopes):
+        return None
+    return issuer_endpoint(issuer, metadata["token_endpoint"])
+
+
+async def authorize_agenda(endpoint, callback, redirect, receive):
+    import httpx2
+    from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
+
+    issuer, metadata = await issuer_metadata(endpoint)
+    register = issuer_endpoint(issuer, metadata["registration_endpoint"])
+    authorize = issuer_endpoint(issuer, metadata["authorization_endpoint"])
+    exchange = issuer_endpoint(issuer, metadata["token_endpoint"])
+    scope = "diagnostics voice offline_access agenda.read"
+    verifier = secrets.token_urlsafe(48)
+    state = secrets.token_urlsafe(32)
+    challenge = urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
+    async with httpx2.AsyncClient(follow_redirects=False, timeout=15) as http:
+        response = await http.post(register, json={
+            "client_name": "Emily Voice", "redirect_uris": [callback],
+            "grant_types": ["authorization_code", "refresh_token"], "response_types": ["code"],
+            "token_endpoint_auth_method": "none", "scope": scope,
+        })
+        response.raise_for_status()
+        client = OAuthClientInformationFull.model_validate_json(response.content)
+        await redirect(authorize + "?" + urlencode({
+            "response_type": "code", "client_id": client.client_id, "redirect_uri": callback,
+            "scope": scope, "state": state, "code_challenge": challenge,
+            "code_challenge_method": "S256", "resource": endpoint,
+        }))
+        result = await receive()
+        if result.state != state or (result.iss and result.iss.rstrip("/") != issuer):
+            raise ValueError("OAuth callback did not match the Emily authorization")
+        response = await http.post(exchange, data={
+            "grant_type": "authorization_code", "client_id": client.client_id,
+            "code": result.code, "redirect_uri": callback, "code_verifier": verifier,
+            "resource": endpoint,
+        })
+        response.raise_for_status()
+        return OAuthToken.model_validate_json(response.content), client
 
 
 async def refresh(keyring, old):
@@ -92,6 +144,7 @@ async def refresh(keyring, old):
     token = OAuthToken.model_validate_json(response.content)
     grant = replace(old, access_token=token.access_token,
                     expires_at=time.time() + (token.expires_in or 0),
+                    scope=token.scope or old.scope,
                     refresh_token=token.refresh_token)
     keyring.save(grant)
     return grant.access_token
