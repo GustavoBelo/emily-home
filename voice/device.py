@@ -5,8 +5,9 @@ PortAudio uses the system default microphone and speaker (e.g. PipeWire).
 Set EMILY_VOICE_MCP_URL to the HTTPS endpoint and run this file with "login"
 followed by the path to the binary. Requires sounddevice, faster-whisper with
 a cached model (EMILY_VOICE_WHISPER_MODEL defaults to large-v3), mcp 2.x,
-edge-tts, and ffmpeg on PATH. Set EMILY_VOICE_SPEAKER_GUARD=1 on open speakers
-that echo into the microphone to pause listening until a reply finishes.
+edge-tts, and ffmpeg on PATH. On Linux, EMILY_VOICE_REMEMBER=1 uses Secret
+Service (secret-tool) to remember authorization. Set EMILY_VOICE_SPEAKER_GUARD=1
+on open speakers that echo into the microphone to pause listening until a reply finishes.
 """
 
 import asyncio
@@ -184,18 +185,45 @@ async def mcp_session(**http_options):
     from mcp import ClientSession
     from mcp.client.streamable_http import streamable_http_client
 
-    url = endpoint()
-    async with httpx2.AsyncClient(follow_redirects=False, timeout=40, **http_options) as http:
-        async with streamable_http_client(url, http_client=http) as streams:
-            async with ClientSession(streams[0], streams[1]) as session:
-                await session.initialize()
-                yield session
+    rejected = False
+
+    async def observe(response):
+        nonlocal rejected
+        if response.request.method == "POST" and response.status_code == 401:
+            rejected = True
+
+    try:
+        async with httpx2.AsyncClient(follow_redirects=False, timeout=40,
+                                     event_hooks={"response": [observe]}, **http_options) as http:
+            async with streamable_http_client(endpoint(), http_client=http) as streams:
+                async with ClientSession(streams[0], streams[1]) as session:
+                    await session.initialize()
+                    yield session
+    except Exception as error:
+        if rejected and "auth" not in http_options:
+            raise RejectedAccessToken from error
+        raise
+
+
+class RejectedAccessToken(Exception):
+    """The MCP transport received a 401 for a stored bearer token."""
 
 
 async def ask():
-    token = os.environ["EMILY_VOICE_TOKEN"]
-    async with mcp_session(headers={"Authorization": f"Bearer {token}"}) as session:
-        result = await session.call_tool("ask_emily", {"question": sys.stdin.read()})
+    remember = os.getenv("EMILY_VOICE_REMEMBER") == "1"
+    token = await desktop_token(interactive=False) if remember else os.environ["EMILY_VOICE_TOKEN"]
+    question = sys.stdin.read()
+
+    async def call(access_token):
+        async with mcp_session(headers={"Authorization": f"Bearer {access_token}"}) as session:
+            return await session.call_tool("ask_emily", {"question": question})
+
+    try:
+        result = await call(token)
+    except RejectedAccessToken:
+        if not remember:
+            raise
+        result = await call(await desktop_token(interactive=False, rejected_token=token))
     if result.is_error:
         raise ValueError("Hermes declined the public voice request")
     answer = "\n".join(part.text for part in result.content if part.type == "text").strip()
@@ -205,6 +233,40 @@ async def ask():
 
 
 async def authorize():
+    if os.getenv("EMILY_VOICE_REMEMBER") == "1":
+        return await desktop_token(interactive=True)
+    tokens, _ = await browser_authorize()
+    return tokens.access_token
+
+
+async def desktop_token(interactive, rejected_token=None):
+    from session_keyring import Grant, Keyring, refresh, refresh_endpoint
+
+    url = endpoint()
+    keyring = Keyring(url)
+    with keyring.lock():
+        grant = keyring.load()
+        if grant and grant.expires_at > time.time() and grant.access_token != rejected_token:
+            if not interactive:
+                return grant.access_token
+            try:
+                async with mcp_session(headers={"Authorization": f"Bearer {grant.access_token}"}) as session:
+                    await session.list_tools()
+                return grant.access_token
+            except RejectedAccessToken:
+                pass
+        if grant and (token := await refresh(keyring, grant)):
+            return token
+        if not interactive:
+            sys.exit("Emily Voice authorization expired. Relaunch to authorize in the browser.")
+        token_endpoint = await refresh_endpoint(url)
+        tokens, client = await browser_authorize(offline=token_endpoint is not None)
+        keyring.save(Grant(tokens.access_token, time.time() + (tokens.expires_in or 0),
+                           tokens.refresh_token, client.client_id, token_endpoint))
+        return tokens.access_token
+
+
+async def browser_authorize(offline=False):
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     import webbrowser
 
@@ -228,6 +290,11 @@ async def authorize():
             self.client = client
 
     storage = Storage()
+    grants = ["authorization_code"]
+    scope = "diagnostics voice"
+    if offline:
+        grants.append("refresh_token")
+        scope += " offline_access"
     loop = asyncio.get_running_loop()
     callback = loop.create_future()
     path = "/callback/" + secrets.token_urlsafe(9)
@@ -271,8 +338,8 @@ async def authorize():
                 server_url=endpoint(),
                 client_metadata=OAuthClientMetadata(
                     client_name="Emily Voice", redirect_uris=[browser_callback],
-                    grant_types=["authorization_code"], response_types=["code"],
-                    token_endpoint_auth_method="none", scope="diagnostics voice",
+                    grant_types=grants, response_types=["code"],
+                    token_endpoint_auth_method="none", scope=scope,
                 ),
                 storage=storage, redirect_handler=redirect, callback_handler=receive,
             )
@@ -284,9 +351,9 @@ async def authorize():
         finally:
             server.shutdown()
             worker.join()
-    if storage.tokens is None:
+    if storage.tokens is None or storage.client is None:
         raise ValueError("No OAuth access token was issued")
-    return storage.tokens.access_token
+    return storage.tokens, storage.client
 
 
 def main():
@@ -294,7 +361,11 @@ def main():
     if mode == "login":
         binary = sys.argv[2]
         token = asyncio.run(authorize())
-        env = dict(os.environ, EMILY_VOICE_TOKEN=token)
+        env = dict(os.environ)
+        if os.getenv("EMILY_VOICE_REMEMBER") == "1":
+            env.pop("EMILY_VOICE_TOKEN", None)
+        else:
+            env["EMILY_VOICE_TOKEN"] = token
         os.execve(binary, [binary, "-python", sys.executable, "-adapter",
                           str(Path(__file__).resolve()), *sys.argv[3:]], env)
     elif mode == "audio":
