@@ -1,13 +1,33 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
+	"errors"
 	"io"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/HuskerMinion/techo5-dot/voice"
 )
+
+func TestCaptureSuppressesAudioDuringSpeakerReply(t *testing.T) {
+	var busy atomic.Bool
+	busy.Store(true)
+	var pcm bytes.Buffer
+	if err := binary.Write(&pcm, binary.LittleEndian, voice.Frame{2000}); err != nil {
+		t.Fatal(err)
+	}
+	mic := make(chan voice.Frame, 1)
+	if err := capture(context.Background(), &pcm, mic, &busy); !errors.Is(err, io.EOF) {
+		t.Fatal(err)
+	}
+	if frame := <-mic; frame != (voice.Frame{}) {
+		t.Fatal("microphone audio reached the engine during a speaker reply")
+	}
+}
 
 func TestPlaybackStopsAndDiscardsOldTurn(t *testing.T) {
 	session, cancel := context.WithTimeout(context.Background(), time.Second)

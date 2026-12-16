@@ -6,7 +6,7 @@ Set EMILY_VOICE_MCP_URL to the HTTPS endpoint and run this file with "login"
 followed by the path to the binary. Requires sounddevice, faster-whisper with
 a cached model (EMILY_VOICE_WHISPER_MODEL defaults to large-v3), mcp 2.x,
 edge-tts, and ffmpeg on PATH. Set EMILY_VOICE_SPEAKER_GUARD=1 on open speakers
-that echo into the microphone to pause recognition during playback.
+that echo into the microphone to pause listening until a reply finishes.
 """
 
 import asyncio
@@ -55,7 +55,8 @@ def audio():
     listen_after = 0.0
 
     def record(input_frames, _frames, _time, status):
-        suppress = status.input_overflow or time.monotonic() < listen_after
+        suppress = status.input_overflow or (guard_playback and
+                                             (pending or time.monotonic() < listen_after))
         try:
             captured.put_nowait(silence if suppress else bytes(input_frames))
         except Full:

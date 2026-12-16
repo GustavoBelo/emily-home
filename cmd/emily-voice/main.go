@@ -14,6 +14,7 @@ import (
 	"os/signal"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unicode/utf8"
@@ -72,14 +73,24 @@ func run(ctx context.Context, python, adapter, token string, threshold uint16) e
 	mic, speaker := make(chan voice.Frame), make(chan voice.Playback)
 	captureDone := make(chan error, 1)
 	engineDone := make(chan struct{})
+	var busy atomic.Bool
+	reply := replyTo(ctx, python, adapter, token, whisper)
+	if os.Getenv("EMILY_VOICE_SPEAKER_GUARD") == "1" {
+		answer := reply
+		reply = func(turn context.Context, audio []voice.Frame, play func(voice.Frame) error) {
+			busy.Store(true)
+			defer busy.Store(false)
+			answer(turn, audio, play)
+		}
+	}
 	go func() {
 		defer close(mic)
-		captureDone <- capture(ctx, input, mic)
+		captureDone <- capture(ctx, input, mic, &busy)
 	}()
 	go func() {
 		defer close(engineDone)
 		defer close(speaker)
-		voice.Run(ctx, threshold, mic, replyTo(ctx, python, adapter, token, whisper), speaker)
+		voice.Run(ctx, threshold, mic, reply, speaker)
 	}()
 	playErr := playDevice(ctx, output, speaker)
 	cancel()
@@ -98,11 +109,14 @@ func run(ctx context.Context, python, adapter, token string, threshold uint16) e
 	return nil
 }
 
-func capture(ctx context.Context, input io.Reader, mic chan<- voice.Frame) error {
+func capture(ctx context.Context, input io.Reader, mic chan<- voice.Frame, busy *atomic.Bool) error {
 	for {
 		var frame voice.Frame
 		if err := binary.Read(input, binary.LittleEndian, &frame); err != nil {
 			return err
+		}
+		if busy.Load() {
+			frame = voice.Frame{}
 		}
 		select {
 		case mic <- frame:
